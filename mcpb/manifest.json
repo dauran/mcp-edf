@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-latest.schema.json",
+  "manifest_version": "0.3",
+  "name": "mcp-edf",
+  "display_name": "EDF",
+  "version": "0.1.0",
+  "description": "EDF electricity consumption in kWh and EUR, per hour, day, month and year.",
+  "long_description": "Local MCP server for the EDF customer area (suiviconso.edf.fr). Reads the electricity drawn from the grid and its cost per hour, day, month or year, with the split by tariff heading (peak / off-peak, Tempo colours), and the supply contract. Read-only. It uses a browser session stored in the macOS keychain by `mcp-edf --login`: see the README.",
+  "author": {
+    "name": "Arnaud Jeulin",
+    "email": "arnaud@dauran.com",
+    "url": "https://github.com/dauran"
+  },
+  "homepage": "https://github.com/dauran/mcp-edf",
+  "documentation": "https://github.com/dauran/mcp-edf#readme",
+  "support": "https://github.com/dauran/mcp-edf/issues",
+  "license": "MIT",
+  "keywords": ["edf", "linky", "electricity", "energy", "tempo"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/mcp-edf",
+    "mcp_config": {
+      "command": "${__dirname}/server/mcp-edf",
+      "args": []
+    }
+  },
+  "tools": [
+    { "name": "get_consumption", "description": "Electricity drawn from the grid in kWh and EUR, per hour, day, month or year" },
+    { "name": "get_contract", "description": "Supply contract: tariff, option, subscribed power, Tempo colour of the day" }
+  ],
+  "compatibility": {
+    "platforms": ["darwin"]
+  }
+}
