@@ -1,0 +1,33 @@
+[package]
+name = "mcp-edf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lightweight local MCP server for the EDF customer area (suiviconso.edf.fr): electricity consumption in kWh and EUR per hour, day, month and year"
+license = "MIT"
+repository = "https://github.com/dauran/mcp-edf"
+readme = "README.md"
+keywords = ["mcp", "edf", "linky", "electricity", "energy"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+libc = "0.2.191"
+rmcp = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io", "schemars"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "sync", "time"] }
+
+# macOS: native TLS (Security.framework) keeps the binary small and avoids bundling a crypto stack.
+[target.'cfg(target_os = "macos")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "query"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["query", "rustls"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
