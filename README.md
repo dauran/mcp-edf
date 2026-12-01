@@ -50,6 +50,14 @@ There is no login / password here. EDF signs you in through its SSO (password, o
 
 **The session expires.** How long it lives is not known yet (see [docs/edf-api.md](docs/edf-api.md)). When EDF rejects it, the tools answer with an error saying so and how old the session was: do the three steps again. No need to restart the MCP client, the server reads the keychain again on its own.
 
+**Faster re-login: a bookmarklet.** Doing the console step every time is tedious. This bookmark copies the session in one click, so re-login is just *open the page → click the bookmark → `mcp-edf --login`*, no console. Chrome drops the `javascript:` prefix when you paste it into the address bar, so add it from the bookmark manager (`⌥⌘B` → menu → *Add new bookmark*):
+
+```
+javascript:(function(){try{var v=['access_token','person-ext-id','site-ext-id'].map(function(k){return JSON.parse(localStorage.getItem(k)).value}).join(':');navigator.clipboard.writeText(v).then(function(){alert('EDF session copied ('+v.length+' chars). Now run: mcp-edf --login')},function(){prompt('Copy this, then run mcp-edf --login',v)})}catch(e){alert('Sign in on suiviconso.edf.fr first')}})();
+```
+
+It reads the three `localStorage` values, so it only works on a tab where you are signed in to suiviconso.edf.fr.
+
 Elsewhere than macOS, pipe the copied value to `mcp-edf --login`: it checks it and prints the three environment variables to set (`EDF_ACCESS_TOKEN`, `EDF_PERSON_EXT_ID`, `EDF_SITE_EXT_ID`).
 
 Check the setup from a terminal:
