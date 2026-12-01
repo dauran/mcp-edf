@@ -1,12 +1,18 @@
-//! The browser session this server borrows.
+//! The credentials this server borrows, for either flow.
 //!
-//! EDF's customer area signs in through the EDF SSO (password, one-time code, bot
-//! protection): nothing a headless client should replay. Instead the user signs in with a
-//! browser and hands over the three values the site keeps in `localStorage`
-//! (`access_token`, `person-ext-id`, `site-ext-id`): the API wants exactly those, as
-//! headers. `mcp-edf --login` validates them and stores them in the macOS keychain; the
-//! server reads them from there, again after a 401, so a new login is picked up without
-//! restarting the MCP client.
+//! Both flows carry the same shape — a secret plus `person-ext-id` and `site-ext-id` — so
+//! one `Session` struct holds both; `token` is the opaque web token or the app's refresh
+//! token depending on the flow.
+//!
+//! - **Web** (`--login`): the three values the site keeps in `localStorage`
+//!   (`access_token`, `person-ext-id`, `site-ext-id`), stored under the keychain service
+//!   `mcp-edf`. Short-lived; on a 401 the keychain is read again (the user may have re-run
+//!   `--login`).
+//! - **App** (`--login-app`): the EDF & Moi app's stable refresh token plus the two ids,
+//!   stored under `mcp-edf-app`. The client mints access tokens from it (see `auth.rs`), so
+//!   it renews silently.
+//!
+//! The client prefers the app session when one is configured, otherwise the web session.
 
 use std::fmt;
 
@@ -127,15 +133,47 @@ pub fn load(cfg: &Config) -> Result<(Session, Source), String> {
     }
 }
 
-/// Store a session in the keychain (replacing the previous one) and read it back.
+/// The app session, if one is configured: `EDF_REFRESH_TOKEN` + the two ids when set,
+/// otherwise the `mcp-edf-app` keychain item. `Ok(None)` means no app session is set up
+/// (so the client falls back to the web flow); `Err` means one is set up but malformed.
+pub fn load_app(cfg: &Config) -> Result<Option<(Session, Source)>, String> {
+    if let Some(t) = &cfg.refresh_token {
+        let (Some(p), Some(s)) = (&cfg.person_ext_id, &cfg.site_ext_id) else {
+            return Err("EDF_REFRESH_TOKEN needs EDF_PERSON_EXT_ID and EDF_SITE_EXT_ID".into());
+        };
+        let session = Session::parse(&format!("{t}:{p}:{s}"))
+            .map_err(|e| format!("EDF_REFRESH_TOKEN / EDF_PERSON_EXT_ID / EDF_SITE_EXT_ID: {e}"))?;
+        return Ok(Some((session, Source::Env)));
+    }
+    match keychain_read(&cfg.app_keychain_service) {
+        Ok(raw) => {
+            let session = Session::parse(&raw)
+                .map_err(|e| format!("keychain item '{}': {e}", cfg.app_keychain_service))?;
+            Ok(Some((session, Source::Keychain)))
+        }
+        // No app keychain item: not an error, the web flow is used instead.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Store a web session in the `mcp-edf` keychain service.
 pub fn store(cfg: &Config, session: &Session) -> Result<(), String> {
-    let service = &cfg.keychain_service;
+    store_service(&cfg.keychain_service, session)
+}
+
+/// Store an app session (refresh token) in the `mcp-edf-app` keychain service.
+pub fn store_app(cfg: &Config, session: &Session) -> Result<(), String> {
+    store_service(&cfg.app_keychain_service, session)
+}
+
+/// Write a session to a keychain service (replacing the previous one) and read it back.
+fn store_service(service: &str, session: &Session) -> Result<(), String> {
     if !service
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
     {
         return Err(format!(
-            "EDF_KEYCHAIN_SERVICE '{service}': only letters, digits, '.', '_' and '-'"
+            "keychain service '{service}': only letters, digits, '.', '_' and '-'"
         ));
     }
     keychain_write(service, &session.encode())?;

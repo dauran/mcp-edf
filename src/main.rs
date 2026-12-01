@@ -1,5 +1,6 @@
 //! mcp-edf: a small local MCP server (stdio) for the EDF customer area (suiviconso.edf.fr).
 
+mod auth;
 mod client;
 mod config;
 mod consumption;
@@ -25,30 +26,45 @@ const HELP: &str = concat!(
     "\n\n",
     "Local MCP server (stdio) for the EDF customer area (suiviconso.edf.fr).\n",
     "Meant to be launched by an MCP client (Claude Desktop, Claude Code, Cursor…).\n\n",
+    "Two flows (auto-selected: app if its refresh token is set up, else web):\n",
+    "  app  a stable refresh token mints access tokens; renews silently (api-edf.edelia.fr)\n",
+    "  web  the browser session; short-lived, re-login every ~20 min (suiviconso.edf.fr)\n\n",
     "Options:\n",
-    "  --login                store the browser session (see below), after checking it\n",
+    "  --login                store the web browser session (see below), after checking it\n",
+    "  --login-app            store the app refresh token (see below), after checking it\n",
     "  --check                print the contract, yesterday per hour and the last 7 days\n",
     "  --call <path> [k=v]…   raw GET /api/<path>, prints the JSON (reverse-engineering aid)\n",
     "  --version              print version\n\n",
-    "Environment:\n",
-    "  EDF_ACCESS_TOKEN       session token (default: read from the macOS keychain)\n",
-    "  EDF_PERSON_EXT_ID      person-ext-id of the session (with EDF_ACCESS_TOKEN)\n",
-    "  EDF_SITE_EXT_ID        site-ext-id of the session (with EDF_ACCESS_TOKEN)\n",
-    "  EDF_KEYCHAIN_SERVICE   keychain service name (default: mcp-edf)\n",
-    "  EDF_USER_AGENT         User-Agent header (default: mcp-edf/<version>)\n",
-    "  EDF_BASE_URL           site base URL (default: https://suiviconso.edf.fr)\n",
+    "Environment (all optional; credentials default to the macOS keychain):\n",
+    "  EDF_ACCESS_TOKEN       web session token, with the two ids below\n",
+    "  EDF_REFRESH_TOKEN      app refresh token, with the two ids below\n",
+    "  EDF_PERSON_EXT_ID      person-ext-id (with a token above)\n",
+    "  EDF_SITE_EXT_ID        site-ext-id (with a token above)\n",
+    "  EDF_KEYCHAIN_SERVICE   web keychain service (default: mcp-edf)\n",
+    "  EDF_APP_KEYCHAIN_SERVICE  app keychain service (default: mcp-edf-app)\n",
+    "  EDF_USER_AGENT         web User-Agent (default: mcp-edf/<version>)\n",
+    "  EDF_BASE_URL           override the API host (default: per flow)\n",
     "  EDF_TIMEOUT_SECS       HTTP timeout (default: 20)\n\n",
 );
 
 /// What `--login` needs, shown by `--help` and when the input is not a session.
 const LOGIN_HELP: &str = concat!(
-    "Session (--login):\n",
+    "Web session (--login):\n",
     "  1. Sign in on https://suiviconso.edf.fr/comprendre\n",
     "  2. In the browser console of that page, run:\n",
     "     copy(['access_token','person-ext-id','site-ext-id']",
     ".map(k=>JSON.parse(localStorage.getItem(k)).value).join(':'))\n",
     "  3. Run `mcp-edf --login`: on macOS it reads the clipboard (and clears it),\n",
     "     elsewhere pipe the copied value to its stdin.\n",
+);
+
+/// What `--login-app` needs, shown by `--help` and when the input is not an app session.
+const APP_LOGIN_HELP: &str = concat!(
+    "App session (--login-app):\n",
+    "  Capture the EDF & Moi app's OAuth with a proxy, then feed `refresh:person:site` —\n",
+    "  the refresh token from an `authorization_code` response, plus the person-ext-id and\n",
+    "  site-ext-id headers — to `mcp-edf --login-app` (clipboard on macOS, else stdin).\n",
+    "  The refresh token does not rotate; keep using the same one.\n",
 );
 
 fn main() {
@@ -62,14 +78,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
-            print!("{HELP}{LOGIN_HELP}");
+            print!("{HELP}{LOGIN_HELP}\n{APP_LOGIN_HELP}");
             return Ok(());
         }
         Some("-V" | "--version") => {
             println!("mcp-edf {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(a) if a.starts_with('-') && !matches!(a, "--login" | "--check" | "--call") => {
+        Some(a)
+            if a.starts_with('-')
+                && !matches!(a, "--login" | "--login-app" | "--check" | "--call") =>
+        {
             return Err(format!("unknown option {a} (see --help)").into());
         }
         _ => {}
@@ -93,6 +112,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = Config::from_env();
         match args.first().map(String::as_str) {
             Some("--login") => login(cfg).await,
+            Some("--login-app") => login_app(cfg).await,
             Some("--check") => check(&Client::new(cfg)?).await,
             Some("--call") => call(&Client::new(cfg)?, &args[1..]).await,
             _ => {
@@ -112,7 +132,7 @@ async fn login(cfg: Config) -> CliResult {
     let mut session = Session::parse(&text).map_err(|e| format!("{e}\n\n{LOGIN_HELP}"))?;
     session.saved_at = Some(util::now_unix());
 
-    let client = Client::with_session(cfg.clone(), session.clone())?;
+    let client = Client::with_web_session(cfg.clone(), session.clone())?;
     // Typed error first; `server::contract` then reuses the cached response.
     match client.contracts().await {
         Ok(_) => {}
@@ -126,7 +146,7 @@ async fn login(cfg: Config) -> CliResult {
         Err(e) => return Err(e.into()),
     }
     let contract = server::contract(&client).await?;
-    eprintln!("ok: EDF accepted the session");
+    eprintln!("ok: EDF accepted the web session");
     println!("{contract}");
 
     match session::store(&cfg, &session) {
@@ -145,6 +165,41 @@ async fn login(cfg: Config) -> CliResult {
             // No keychain here: the session goes through the environment.
             eprintln!("no keychain on this platform: put these in the MCP client's env");
             println!("EDF_ACCESS_TOKEN={}", session.token);
+            println!("EDF_PERSON_EXT_ID={}", session.person_ext_id);
+            println!("EDF_SITE_EXT_ID={}", session.site_ext_id);
+            Ok(())
+        }
+    }
+}
+
+/// `--login-app`: take the app refresh token (`refresh:person:site`), check it against the
+/// API by minting an access token, and store it. The refresh token does not rotate.
+async fn login_app(cfg: Config) -> CliResult {
+    let (text, from_clipboard) = login_input()?;
+    let mut session = Session::parse(&text).map_err(|e| format!("{e}\n\n{APP_LOGIN_HELP}"))?;
+    session.saved_at = Some(util::now_unix());
+
+    let client = Client::with_app_session(cfg.clone(), session.clone())?;
+    // Minting the access token from the refresh token is the real test; `contract` reuses it.
+    let contract = server::contract(&client).await?;
+    eprintln!("ok: EDF accepted the app refresh token");
+    println!("{contract}");
+
+    match session::store_app(&cfg, &session) {
+        Ok(()) => {
+            eprintln!(
+                "ok: stored in the keychain (service '{}'); the server renews access tokens by itself",
+                cfg.app_keychain_service
+            );
+            if from_clipboard {
+                clear_clipboard();
+            }
+            Ok(())
+        }
+        Err(e) if cfg!(target_os = "macos") => Err(e.into()),
+        Err(_) => {
+            eprintln!("no keychain on this platform: put these in the MCP client's env");
+            println!("EDF_REFRESH_TOKEN={}", session.token);
             println!("EDF_PERSON_EXT_ID={}", session.person_ext_id);
             println!("EDF_SITE_EXT_ID={}", session.site_ext_id);
             Ok(())
@@ -179,13 +234,14 @@ fn clear_clipboard() {
 
 /// `--check`: sanity test from a terminal, before wiring the server into a client.
 async fn check(client: &Client) -> CliResult {
+    let mode = client.mode().await?;
     let session = client.session().await?;
     let now = util::now_unix();
     let (today, _, _) = util::paris_from_unix(now);
     let contract = server::contract(client).await?;
     match session.age(now) {
-        Some(age) => eprintln!("ok: session accepted (stored {age} ago)"),
-        None => eprintln!("ok: session accepted"),
+        Some(age) => eprintln!("ok: accepted ({}, stored {age} ago)", mode.label()),
+        None => eprintln!("ok: accepted ({})", mode.label()),
     }
     println!("{contract}");
 

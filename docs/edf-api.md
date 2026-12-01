@@ -56,7 +56,7 @@ The app keeps the three values in `localStorage`, each wrapped as `{"value":"…
 copy(['access_token','person-ext-id','site-ext-id'].map(k=>JSON.parse(localStorage.getItem(k)).value).join(':'))
 ```
 
-**Lifetime of the token: unknown** 🔍. The front-end holds no `expires_in` and no refresh token (neither string appears in its bundles): when a call answers 401 it sends the user back to the login. `mcp-edf --login` records when a session was stored, and the "rejected" error says how old it was: that is how the lifetime will be learned.
+**Lifetime of the web token: ~20–40 minutes** (measured: alive at 7 min, rejected by 44 min). The front-end holds no `expires_in` and no refresh token (neither string appears in its bundles): when a call answers 401 it sends the user back to the login. So the web flow needs a manual re-login; the app flow (below) avoids it with a refresh token.
 
 ### How the site obtains the token 🔍
 
@@ -114,7 +114,27 @@ Seen in the capture ✅ (observed, not replayed by this server):
 
    The response has exactly the shape documented below for `consumptions`. `GET /api/v2/sites/-` returns the site (address, `pointsOfDelivery.elec[].meter` with `type: SMART_METER` and `firstCommunicationDate`), and the app posts to `/api/v2/sites/-/last-load-curve?ts=<today>` (204) at startup.
 
-Not captured yet 🔍: the `refresh_token` grant (whether the refresh token rotates, how long it lives), and the hourly screens.
+#### The refresh grant ✅
+
+Confirmed 2026-12-01 (a later Proxyman capture, and replayed from a standalone `curl`). To renew, the app re-posts to the **same** SSO token endpoint:
+
+```http
+POST /sso/oauth2/INTERNET/access_token HTTP/1.1
+Host: espace-client.edf.fr
+Authorization: Basic base64("EDFETMOI_iPhone:")
+User-Agent: edfetmoi/16.16/iOS
+Content-Type: application/x-www-form-urlencoded
+Accept: application/json
+
+grant_type=refresh_token&refresh_token=<uuid>
+```
+
+- **No cookies.** The refresh request carries no Akamai cookie (no `bm_sz`, no `akacd`); the only non-standard header is `x-dynatrace` (telemetry, ignorable).
+- **The User-Agent is what gates it** ✅. A bare `curl` (default UA) gets `403 Access Denied` (HTML) from Akamai; with `User-Agent: edfetmoi/16.16/iOS` the same request reaches the SSO, which answers clean OAuth JSON (a wrong token → `400 {"error":"invalid_grant"}`). So the earlier 403 was the UA, not a fundamental wall: the flow is replicable from a non-app client, no cookie and no TLS impersonation needed.
+- **The refresh token does not rotate** ✅. A `refresh_token` grant's response holds `access_token`, `expires_in` (1199), `id_token`, `scope` — and **no** `refresh_token`. The same one is reused for every refresh; only the `authorization_code` login returns a refresh token. Observed working from 15:38 to 18:19 (2 h 41) across several refreshes.
+- **Lifetime**: at least ~3 h, not fully measured. Whether a fresh `authorization_code` login (the app re-logging in) revokes earlier refresh tokens is unconfirmed 🔍.
+
+This is the server's **app mode** (`mcp-edf --login-app`): it stores the refresh token once (no rotation to track) and mints a 20-minute access token on demand, renewing on a 401, against `api-edf.edelia.fr`. The `v2/sites/-/consumptions`, `.../consumptions/load-curve`, `.../elec-contracts` and `v1/peak-day-types` endpoints all answer there with the SSO access token, identically to the web host ✅ (checked 2026-12-01). Still 🔍: the hourly screens, and the exact refresh-token TTL.
 
 The app downloads its endpoint list from `https://particulier.edf.fr/content/EDF-et-Moi/administration-technique/configuration/webservices/jcr:content.mobile.json` (no authentication). On `api-edf.edelia.fr` it names, among others 🔍:
 

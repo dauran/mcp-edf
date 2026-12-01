@@ -26,9 +26,9 @@ hour, day, month or year (get_consumption), and the supply contract (get_contrac
 (`eur_subscription` is that share). Only grid consumption: solar production and \
 self-consumption are not in these figures. Data arrives the next day: today is always missing \
 and the last days may be flagged `estimated`. Dates are Europe/Paris. \
-The server uses a browser session that expires: when a tool reports a rejected or missing \
-session, tell the user to sign in on suiviconso.edf.fr and run `mcp-edf --login` (see the \
-README), then retry. Read-only.";
+The server authenticates with EDF and can renew on its own, but a session can still expire: \
+when a tool reports a rejected or missing session, tell the user to re-authenticate as the \
+error and the README explain, then retry. Read-only.";
 
 #[derive(Clone)]
 pub struct EdfServer {

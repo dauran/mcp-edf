@@ -1,13 +1,15 @@
-//! Thin client for the (undocumented) API behind suiviconso.edf.fr.
+//! Thin client for the (undocumented) EDF consumption API, in either flow.
 //!
-//! Quirks handled here so the tools don't have to:
-//! - Every call needs three headers: `Authorization: Bearer <token>`, `person-ext-id` and
-//!   `site-ext-id`. Any of them missing → HTTP 401, with no hint about which one.
-//! - There is no refresh token: on a 401 the session is read again from the keychain (the
-//!   user may have run `--login` since), and the call retried once.
+//! Two ways to authenticate (see `auth.rs`), picked automatically:
+//! - **App**: a stable refresh token mints ~20-minute SSO access tokens, used as `Bearer`
+//!   on `api-edf.edelia.fr`. Renews silently; no manual re-login.
+//! - **Web**: the opaque token the browser holds, used on `suiviconso.edf.fr`. Short-lived;
+//!   on a 401 the keychain is read again (the user may have re-run `--login`).
+//!
+//! Either way every call needs three headers (`Authorization: Bearer …`, `person-ext-id`,
+//! `site-ext-id`) and the app's User-Agent in app mode. Quirks handled here:
 //! - `beginTs` / `endTs` are UTC instants; the buckets of the response follow Europe/Paris.
-//! - Hourly data only exists on the load-curve endpoint: `consumptions` with
-//!   `stepUnit=HOURS` answers too, with meaningless index-based estimates.
+//! - Hourly data only exists on the load-curve endpoint.
 //! - Responses are cached for a few minutes: an assistant tends to ask twice.
 
 use std::collections::HashMap;
@@ -18,6 +20,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::auth::{self, APP_BASE_URL, WEB_BASE_URL};
 use crate::config::{Config, SITE_URL};
 use crate::session::{self, Session, Source};
 use crate::util::{iso_utc, now_unix};
@@ -29,7 +32,7 @@ const CACHE_MAX: usize = 64;
 
 #[derive(Debug)]
 pub enum ApiError {
-    /// No session, or the API rejected it (expired, logged out).
+    /// No credentials, or the API rejected them (expired, logged out).
     Auth(String),
     /// Anything else (network, bot protection, unexpected payload).
     Other(String),
@@ -47,6 +50,22 @@ impl fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 pub type Result<T> = std::result::Result<T, ApiError>;
+
+/// Which flow the client authenticates with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Web,
+    App,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Web => "web session",
+            Mode::App => "app refresh token",
+        }
+    }
+}
 
 /// Bucket size of the `consumptions` endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +85,24 @@ impl Step {
     }
 }
 
+/// A resolved authentication context: the flow, the credentials, and the host / UA to use.
+#[derive(Clone)]
+struct Resolved {
+    mode: Mode,
+    /// Web: the opaque token. App: the refresh token.
+    session: Session,
+    source: Source,
+    base_url: String,
+    user_agent: String,
+}
+
 pub struct Client {
     cfg: Config,
     http: reqwest::Client,
-    session: Mutex<Option<(Session, Source)>>,
+    /// Resolved on first use (or set eagerly by the `--login*` constructors).
+    resolved: Mutex<Option<Resolved>>,
+    /// App mode: the minted SSO access token in use.
+    access: Mutex<Option<auth::Access>>,
     cache: Mutex<HashMap<String, (Instant, Value)>>,
 }
 
@@ -77,38 +110,104 @@ impl Client {
     pub fn new(cfg: Config) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs))
-            .user_agent(&cfg.user_agent)
             .build()
             .map_err(|e| ApiError::Other(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
             cfg,
             http,
-            session: Mutex::new(None),
+            resolved: Mutex::new(None),
+            access: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// A client bound to a session that is not stored yet (`--login` validates it first).
-    pub fn with_session(cfg: Config, session: Session) -> Result<Self> {
+    /// A client bound to a web session that is not stored yet (`--login` validates first).
+    pub fn with_web_session(cfg: Config, session: Session) -> Result<Self> {
+        let base_url = cfg
+            .base_url
+            .clone()
+            .unwrap_or_else(|| WEB_BASE_URL.to_owned());
+        let user_agent = cfg.user_agent.clone();
         let client = Self::new(cfg)?;
-        // `Env`: never replaced by whatever the keychain holds.
-        *client.session.try_lock().expect("fresh mutex") = Some((session, Source::Env));
+        *client.resolved.try_lock().expect("fresh mutex") = Some(Resolved {
+            mode: Mode::Web,
+            session,
+            source: Source::Env,
+            base_url,
+            user_agent,
+        });
         Ok(client)
     }
 
-    /// The session in use, loading it on first call.
-    pub async fn session(&self) -> Result<Session> {
-        Ok(self.ensure_session().await?.0)
+    /// A client bound to an app refresh token that is not stored yet (`--login-app`).
+    pub fn with_app_session(cfg: Config, session: Session) -> Result<Self> {
+        let base_url = cfg
+            .base_url
+            .clone()
+            .unwrap_or_else(|| APP_BASE_URL.to_owned());
+        let user_agent = cfg.app_user_agent.clone();
+        let client = Self::new(cfg)?;
+        *client.resolved.try_lock().expect("fresh mutex") = Some(Resolved {
+            mode: Mode::App,
+            session,
+            source: Source::Env,
+            base_url,
+            user_agent,
+        });
+        Ok(client)
     }
 
-    async fn ensure_session(&self) -> Result<(Session, Source)> {
-        let mut guard = self.session.lock().await;
-        if let Some(s) = guard.as_ref() {
-            return Ok(s.clone());
+    /// The credentials in use, loading them on first call.
+    pub async fn session(&self) -> Result<Session> {
+        Ok(self.ensure().await?.session)
+    }
+
+    /// The flow in use, resolving it on first call.
+    pub async fn mode(&self) -> Result<Mode> {
+        Ok(self.ensure().await?.mode)
+    }
+
+    async fn ensure(&self) -> Result<Resolved> {
+        let mut guard = self.resolved.lock().await;
+        if let Some(r) = guard.as_ref() {
+            return Ok(r.clone());
         }
-        let s = session::load(&self.cfg).map_err(ApiError::Auth)?;
-        *guard = Some(s.clone());
-        Ok(s)
+        let r = resolve(&self.cfg).map_err(ApiError::Auth)?;
+        *guard = Some(r.clone());
+        Ok(r)
+    }
+
+    /// The bearer to send: the web token, or a minted (cached) app access token.
+    async fn bearer(&self, r: &Resolved) -> Result<String> {
+        match r.mode {
+            Mode::Web => Ok(r.session.token.clone()),
+            Mode::App => {
+                {
+                    let cached = self.access.lock().await;
+                    if let Some(a) = cached.as_ref() {
+                        if a.fresh() {
+                            return Ok(a.token.clone());
+                        }
+                    }
+                }
+                self.mint(r).await
+            }
+        }
+    }
+
+    /// Mint a fresh app access token from the refresh token and cache it.
+    async fn mint(&self, r: &Resolved) -> Result<String> {
+        let access = auth::refresh(
+            &self.http,
+            &self.cfg.sso_url,
+            &self.cfg.app_client_id,
+            &r.user_agent,
+            &r.session.token,
+        )
+        .await?;
+        let token = access.token.clone();
+        *self.access.lock().await = Some(access);
+        Ok(token)
     }
 
     /// `GET {base}/api/{path}?{params}`, authenticated, cached.
@@ -117,28 +216,41 @@ impl Client {
         if let Some(hit) = self.cached(&key).await {
             return Ok(hit);
         }
+        let mut r = self.ensure().await?;
         let mut retried = false;
         loop {
-            let (session, source) = self.ensure_session().await?;
-            match self.send(path, params, &session).await {
-                Err(ApiError::Auth(_)) => {
-                    // Rejected. A keychain session may have been renewed by `--login`
-                    // while this server was running: read it again, once.
-                    if !retried && source == Source::Keychain {
-                        retried = true;
-                        if let Ok(fresh) = session::load(&self.cfg) {
-                            if fresh.0.token != session.token {
-                                *self.session.lock().await = Some(fresh);
-                                continue;
-                            }
-                        }
-                    }
-                    return Err(expired(&session, source));
-                }
+            let bearer = self.bearer(&r).await?;
+            match self.send(&r, &bearer, path, params).await {
                 Ok(v) => {
                     self.remember(key, &v).await;
                     return Ok(v);
                 }
+                Err(ApiError::Auth(_)) if !retried => {
+                    retried = true;
+                    match r.mode {
+                        // Drop the stale access token; the next bearer() re-mints (and
+                        // surfaces a dead refresh token as a helpful error).
+                        Mode::App => *self.access.lock().await = None,
+                        // The keychain may hold a newer session (`--login` was re-run).
+                        Mode::Web => {
+                            let fresh = (r.source == Source::Keychain)
+                                .then(|| session::load(&self.cfg).ok())
+                                .flatten();
+                            match fresh {
+                                Some((s, src)) if s.token != r.session.token => {
+                                    r = Resolved {
+                                        session: s,
+                                        source: src,
+                                        ..r.clone()
+                                    };
+                                    *self.resolved.lock().await = Some(r.clone());
+                                }
+                                _ => return Err(give_up(r.mode, &r.session, r.source)),
+                            }
+                        }
+                    }
+                }
+                Err(ApiError::Auth(_)) => return Err(give_up(r.mode, &r.session, r.source)),
                 other => return other,
             }
         }
@@ -163,16 +275,23 @@ impl Client {
         cache.insert(key, (Instant::now(), v.clone()));
     }
 
-    async fn send(&self, path: &str, params: &[(&str, String)], s: &Session) -> Result<Value> {
-        let url = format!("{}/api/{}", self.cfg.base_url, path.trim_start_matches('/'));
+    async fn send(
+        &self,
+        r: &Resolved,
+        bearer: &str,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Value> {
+        let url = format!("{}/api/{}", r.base_url, path.trim_start_matches('/'));
         let resp = self
             .http
             .get(&url)
             .query(params)
             .header("Accept", "application/json")
-            .header("Authorization", format!("Bearer {}", s.token))
-            .header("person-ext-id", &s.person_ext_id)
-            .header("site-ext-id", &s.site_ext_id)
+            .header("User-Agent", &r.user_agent)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("person-ext-id", &r.session.person_ext_id)
+            .header("site-ext-id", &r.session.site_ext_id)
             .send()
             .await
             .map_err(|e| ApiError::Other(format!("{path}: {}", e.without_url())))?;
@@ -253,6 +372,34 @@ impl Client {
     }
 }
 
+/// Resolve the flow and credentials: the app session when one is configured, else the web
+/// session. The base URL defaults per flow unless `EDF_BASE_URL` overrides it.
+fn resolve(cfg: &Config) -> std::result::Result<Resolved, String> {
+    if let Some((session, source)) = session::load_app(cfg)? {
+        return Ok(Resolved {
+            mode: Mode::App,
+            session,
+            source,
+            base_url: cfg
+                .base_url
+                .clone()
+                .unwrap_or_else(|| APP_BASE_URL.to_owned()),
+            user_agent: cfg.app_user_agent.clone(),
+        });
+    }
+    let (session, source) = session::load(cfg)?;
+    Ok(Resolved {
+        mode: Mode::Web,
+        session,
+        source,
+        base_url: cfg
+            .base_url
+            .clone()
+            .unwrap_or_else(|| WEB_BASE_URL.to_owned()),
+        user_agent: cfg.user_agent.clone(),
+    })
+}
+
 /// `2026-11-29T23:00:00.000Z`
 fn millis(t: i64) -> String {
     format!("{}.000Z", iso_utc(t).trim_end_matches('Z'))
@@ -272,19 +419,30 @@ fn cache_key(path: &str, params: &[(&str, String)]) -> String {
     key
 }
 
-fn expired(session: &Session, source: Source) -> ApiError {
-    let age = session
-        .age(now_unix())
-        .map(|a| format!(" (stored {a} ago)"))
-        .unwrap_or_default();
-    let fix = match source {
-        Source::Keychain => "run `mcp-edf --login` (no restart needed)".to_owned(),
-        Source::Env => "update EDF_ACCESS_TOKEN and restart the MCP client".to_owned(),
-    };
-    ApiError::Auth(format!(
-        "rejected by EDF (HTTP 401){age}: it has expired or was signed out. \
-         Sign in again on {SITE_URL}, then {fix}"
-    ))
+/// The user-facing error when a 401 could not be recovered.
+fn give_up(mode: Mode, session: &Session, source: Source) -> ApiError {
+    match mode {
+        Mode::App => ApiError::Auth(
+            "rejected by EDF (HTTP 401) even after renewing the access token. If this \
+             persists the refresh token is probably dead — capture a fresh one and run \
+             `mcp-edf --login-app`."
+                .into(),
+        ),
+        Mode::Web => {
+            let age = session
+                .age(now_unix())
+                .map(|a| format!(" (stored {a} ago)"))
+                .unwrap_or_default();
+            let fix = match source {
+                Source::Keychain => "run `mcp-edf --login` (no restart needed)",
+                Source::Env => "update EDF_ACCESS_TOKEN and restart the MCP client",
+            };
+            ApiError::Auth(format!(
+                "rejected by EDF (HTTP 401){age}: it has expired or was signed out. \
+                 Sign in again on {SITE_URL}, then {fix}"
+            ))
+        }
+    }
 }
 
 /// Map an HTTP status + body to a JSON payload or a typed error.
@@ -348,14 +506,19 @@ mod tests {
     }
 
     #[test]
-    fn expired_sessions_say_what_to_do() {
+    fn give_up_messages_fit_the_mode() {
         let mut s = Session::parse("0a1b2c3d-1111-4222-8333-444455556666:1:2").unwrap();
         s.saved_at = Some(now_unix() - 7200);
-        let msg = expired(&s, Source::Keychain).to_string();
-        assert!(msg.contains("stored 2 h ago") && msg.contains("--login"));
-        assert!(!msg.contains("0a1b2c3d"), "no token in errors");
-        let env = expired(&s, Source::Env).to_string();
-        assert!(env.contains("EDF_ACCESS_TOKEN"));
+        let web = give_up(Mode::Web, &s, Source::Keychain).to_string();
+        assert!(web.contains("stored 2 h ago") && web.contains("--login"));
+        assert!(!web.contains("0a1b2c3d"), "no token in errors");
+        assert!(
+            give_up(Mode::Web, &s, Source::Env)
+                .to_string()
+                .contains("EDF_ACCESS_TOKEN")
+        );
+        let app = give_up(Mode::App, &s, Source::Keychain).to_string();
+        assert!(app.contains("--login-app") && !app.contains("0a1b2c3d"));
     }
 
     #[test]
