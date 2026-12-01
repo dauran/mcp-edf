@@ -13,7 +13,8 @@ All figures in the examples are made up; the shapes are the real ones.
 | `suiviconso.edf.fr` | The web app (an Angular single-page app; its settings call it `equilibre` / `jedi`) and its API, same origin, under `/api/v1/` and `/api/v2/` |
 | `espace-client.edf.fr/sso/oauth2/INTERNET/` | EDF's SSO: OAuth 2 / OpenID Connect endpoints (`authorize`, `access_token`) |
 | `particulier.edf.fr` | The customer area's home, where the SSO sends users back |
-| `api-edf.edelia.fr` | The same family of API as the EDF & Moi mobile app reaches it 🔍 (see "The mobile app's flow") |
+| `api-edf.edelia.fr` | The same API as the EDF & Moi mobile app reaches it, with the SSO token as bearer ✅ (see "The mobile app's flow") |
+| `api.plaasma.edf.fr`, `api-commerce.edf.fr`, `api-particuliers.edf.com` | Other back ends of the mobile app: customer and contracts, Tempo calendar, legacy XML services |
 
 The app's public settings are in `https://suiviconso.edf.fr/jedi-env-settings-<version>.js` (`window.envSettings`). The useful ones:
 
@@ -72,11 +73,61 @@ Other entry points in the same code: `POST /api/v1/openid/sites` (`{idToken, per
 
 Step 1 is a human login: a password or a one-time code, on a site protected by a bot manager (its `_abck` / `bm_sz` cookies are set on `.edf.fr` ✅). A headless client replaying it would be fragile and is the kind of traffic that gets an account flagged. So the server borrows the session of a browser the user signed in with, and asks for a new one when it is rejected.
 
-### The mobile app's flow 🔍
+### The mobile app's flow
 
-[droso-hass/edf-api](https://github.com/droso-hass/edf-api) (Python, archived in November 2022) documented how the EDF & Moi Android app did it at the time: the same SSO with the app's own client id, PKCE, a custom-scheme redirect, and a `refresh_token` grant. The SSO's access token was then used directly as the bearer on `https://api-edf.edelia.fr/api/v1/`, with the same `person-ext-id` (customer number) and `site-ext-id` (supply point) headers, on endpoints such as `sites/-/load-curve?step=30&begin-date=…&end-date=…&withCost=true` and `sites/-/smart-monthly-elec-consumptions?begin-month=…&end-month=…`.
+The EDF & Moi app signs in on the same SSO but keeps a **refresh token**, and uses the SSO's access token directly as the API bearer. Captured with Proxyman on 2026-12-01 (EDF & Moi 16.16, iOS; the app does not pin its certificates). [droso-hass/edf-api](https://github.com/droso-hass/edf-api) (Python, archived in November 2022) described the same flow for the Android app; its README ends with the warning that the API "could get your account banned".
 
-A refresh token would remove the need to log in again by hand. It is not used here: nothing of it has been checked since 2022, and that repository's README ends its life with the warning that the API "could get your account banned".
+Seen in the capture ✅ (observed, not replayed by this server):
+
+1. The login itself runs in the system browser sheet, outside the app's own traffic: `GET https://espace-client.edf.fr/sso/oauth2/INTERNET/authorize` with PKCE. Its exact parameters (scope, prompt…) were not in the capture 🔍.
+2. The browser comes back on the custom scheme `edfetmoiauth:/oauthcallback?code=…`, and the app exchanges the code:
+
+   ```http
+   POST /sso/oauth2/INTERNET/access_token HTTP/1.1
+   Host: espace-client.edf.fr
+   Authorization: Basic base64("EDFETMOI_iPhone:")
+   Content-Type: application/x-www-form-urlencoded; charset=UTF-8
+
+   code=<uuid>&code_verifier=<43 chars>&redirect_uri=edfetmoiauth:/oauthcallback&grant_type=authorization_code
+   ```
+
+   The client is public: id `EDFETMOI_iPhone` (`EDFETMOI_Android` on Android), empty secret.
+
+   ```json
+   {"access_token": "<uuid>", "refresh_token": "<uuid>", "id_token": "<JWT>", "token_type": "Bearer",
+    "expires_in": 1199, "nonce": "…",
+    "scope": "edelia_elec_consumption:read edelia_detailed_consumption:read edelia_elec_tariff_changes:read edelia_home_profile:read openid profile email b2c_services b2c_business_process …"}
+   ```
+
+   **The access token lives 20 minutes** (`expires_in: 1199`). The id token is a ForgeRock JWT (`iss: https://espace-client.edf.fr:443/sso/oauth2/INTERNET`, `aud: EDFETMOI_iPhone`, `realm: /INTERNET`).
+3. `GET https://api.plaasma.edf.fr/edfetmoi-digit-exp/rest/v1/espaces-client/individu` (bearer = the access token) returns the customer's contracts. The two header values come from there: `donneesRetour.accordCo[0].bp.numero` is `person-ext-id` (the "BP" number) and `donneesRetour.accordCo[0].numero` is `site-ext-id` (the commercial agreement number, not the meter's PDL).
+4. The consumption API is called on `https://api-edf.edelia.fr`, with the **same three headers** as the web site, the bearer being the SSO access token itself:
+
+   ```http
+   GET /api/v2/sites/-/fluids/elec/consumptions?beginTs=2025-11-30T23:00:00Z&endTs=2026-11-30T23:00:00Z&stepUnit=MONTHS&stepValue=1&withEstimated=SURROUNDING_ESTIMATED&withLoadCurveCompletion=true HTTP/1.1
+   Host: api-edf.edelia.fr
+   Authorization: Bearer <access token>
+   person-ext-id: <BP number>
+   site-ext-id: <agreement number>
+   User-Agent: edfetmoi/16.16/iOS
+   ```
+
+   The response has exactly the shape documented below for `consumptions`. `GET /api/v2/sites/-` returns the site (address, `pointsOfDelivery.elec[].meter` with `type: SMART_METER` and `firstCommunicationDate`), and the app posts to `/api/v2/sites/-/last-load-curve?ts=<today>` (204) at startup.
+
+Not captured yet 🔍: the `refresh_token` grant (whether the refresh token rotates, how long it lives), and the hourly screens.
+
+The app downloads its endpoint list from `https://particulier.edf.fr/content/EDF-et-Moi/administration-technique/configuration/webservices/jcr:content.mobile.json` (no authentication). On `api-edf.edelia.fr` it names, among others 🔍:
+
+| Path under `/api/` | |
+|---|---|
+| `v2/sites/-/consumptions`, `v2/sites/-/consumptions/load-curve` | the two endpoints this server uses on the web host |
+| `v2/sites/-/fluids/elec/consumptions`, `v2/sites/-/fluids/gas/consumptions` | per-fluid variant (the one captured) |
+| `v2/sites/-/load-curves/days`, `v2/sites/-/last-load-curve` | load-curve availability |
+| `v2/sites/-/compositions/consumption-autoconsumption-production`, `v1/sites/-/daily-auto-consumptions` | consumption / self-consumption / production, for homes with solar panels |
+| `v2/sites/-/forecast-consumptions`, `v1/sites/-/usage-breakdowns`, `v1/sites/-/indoor-temperatures`, `v2/sites/-/iot-status` | forecasts, breakdown by usage, connected devices |
+| `v1/sites/-/load-curve`, `v1/sites/-/smart-daily-elec-consumptions`, `v1/sites/-/smart-monthly-elec-consumptions` | the older v1 endpoints droso-hass used |
+
+Tempo days come from another API in the app: `GET https://api-commerce.edf.fr/commerce-activet/api/v1/calendrier-jours-effacement?option=…&dateApplicationBorneInf=…&dateApplicationBorneSup=…&identifiantConsommateur=…` → `content.options[].calendrier[]: {dateApplication, statut}` (a date range, unlike `peak-day-types`), and `…/saisons/search?dateReference=…&option=…` for the season's counters (`typeJourEff`, `nombreJours`, `nombreJoursTires`). Neither request carries the bearer ✅.
 
 ## Endpoints
 
