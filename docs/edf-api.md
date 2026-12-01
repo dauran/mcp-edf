@@ -220,7 +220,7 @@ Behaviour ✅:
 - One request can cover a year of days (365 buckets). Longer has not been tried. Twelve months need not be a calendar year (March to February works), and four years fit in one request.
 - Percent-encoded timestamps (`beginTs=2026-11-29T23%3A00%3A00.000Z`) are accepted, like the raw colons the page sends.
 - A bucket with no data yet (today, the days to come, a month not started) is there, with zeros and `status` / `nature` `EMPTY`. Today was `EMPTY` at 15:40.
-- **The last day is first an estimate.** Yesterday shows up as `nature: ESTIMATED`, `quality: 0`, with a `BAD_INDEX…` flag and a kWh figure that can be far from the load curve's, until the meter index arrives; it then becomes `REAL`. Month and year buckets containing such a day are `ESTIMATED` too.
+- **The last day is first an estimate.** Yesterday shows up as `nature: ESTIMATED`, `quality: 0`, with a `BAD_INDEX…` flag and a kWh figure that can be far from the load curve's, until the meter index arrives; it then becomes `REAL`. Month and year buckets containing such a day are `ESTIMATED` too. Confirmed on real data ✅: for a recent day the estimated daily total can be several times below the sum of that same day's load curve, so prefer the hourly endpoint for the last day or two.
 - `stepUnit=HOURS` is accepted (24 buckets of `PT1H` per day) but the hours are index-based estimates (`quality: 0`) that do not match the load curve. Hourly data must come from `load-curve`.
 - The cost is computed by EDF from the contract's prices. Whether it reproduces the bill to the cent (taxes, price changes during a period) has not been checked 🔍.
 - These figures are what the meter counted as drawn from the grid. A home with solar panels sees its self-consumption nowhere here.
@@ -287,7 +287,7 @@ Today and tomorrow only. `value`: `BLEU`, `BLANC`, `ROUGE`. Whether it accepts a
 {"timestamp": 1796130000000, "path": "/api/v2/sites/-/consumptions", "status": 401, "error": "Unauthorized", "requestId": "0a1b2c3d-12345678"}
 ```
 
-Only the 401 has been seen ✅. A `403` with an HTML body would not come from the API but from the bot protection in front of it 🔍. The server sends an honest `User-Agent` (`mcp-edf/<version>`); `EDF_USER_AGENT` overrides it if that ever becomes a problem.
+Only the 401 has been seen from the API ✅. The `edf.fr` hosts sit behind Akamai Bot Manager (the browser carries its `_abck` / `bm_sz` cookies), and a bare client is blocked on the SSO host `espace-client.edf.fr` (`403 Access Denied`, HTML) ✅. But the authenticated `/api` calls on `suiviconso.edf.fr` go through **from a standalone client with only the three headers and no Akamai cookie** ✅ (checked 2026-12-01 with the Rust binary: `--login` and `--check` against the live API). So a `403` with an HTML body, if it ever shows up, is the bot protection and not the API. The server sends an honest `User-Agent` (`mcp-edf/<version>`); `EDF_USER_AGENT` overrides it if that ever becomes a problem.
 
 ## Footprint
 
