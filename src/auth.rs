@@ -88,14 +88,6 @@ pub async fn refresh(
 
 fn interpret_refresh(status: StatusCode, text: &str) -> Result<Access> {
     let body: Option<Value> = serde_json::from_str(text).ok();
-    // Akamai's block page is HTML, not JSON.
-    if status == StatusCode::FORBIDDEN && body.is_none() {
-        return Err(ApiError::Auth(
-            "the SSO refused the refresh (HTTP 403, not JSON): EDF's bot protection is \
-             blocking this client (check EDF_APP_USER_AGENT)"
-                .into(),
-        ));
-    }
     if let Some(at) = body
         .as_ref()
         .and_then(|b| b.get("access_token"))
@@ -112,15 +104,37 @@ fn interpret_refresh(status: StatusCode, text: &str) -> Result<Access> {
                 + Duration::from_secs(ttl.saturating_sub(EARLY_RENEW_SECS).max(30)),
         });
     }
-    // invalid_grant (dead refresh token), or anything else without a token.
-    let desc = body
+    // A clean OAuth error means the refresh token itself is bad → re-login. Only this case
+    // tells the user to capture a fresh one.
+    if let Some(desc) = body
         .as_ref()
         .and_then(|b| b.get("error_description").or_else(|| b.get("error")))
         .and_then(Value::as_str)
-        .unwrap_or("no access_token in the response");
-    Err(ApiError::Auth(format!(
-        "the refresh token was rejected ({desc}): capture a fresh one and run \
-         `mcp-edf --login-app`"
+    {
+        return Err(ApiError::Auth(format!(
+            "the refresh token was rejected ({desc}): capture a fresh one and run \
+             `mcp-edf --login-app`"
+        )));
+    }
+    // No token and no OAuth error: an infrastructure problem, not a dead token. Report it as
+    // transient so the server does not send the user off to re-authenticate.
+    if status == StatusCode::FORBIDDEN {
+        return Err(ApiError::Other(
+            "the SSO refused the refresh (HTTP 403): EDF's bot protection is blocking this \
+             client (check EDF_APP_USER_AGENT)"
+                .into(),
+        ));
+    }
+    if status.is_server_error() {
+        return Err(ApiError::Other(format!(
+            "EDF's SSO is temporarily unavailable (HTTP {}): retry in a few minutes — the \
+             refresh token is probably still valid",
+            status.as_u16()
+        )));
+    }
+    Err(ApiError::Other(format!(
+        "unexpected response from the SSO (HTTP {}): no access token and no error",
+        status.as_u16()
     )))
 }
 
@@ -158,8 +172,30 @@ mod tests {
     }
 
     #[test]
-    fn akamai_block_is_flagged() {
+    fn akamai_block_is_transient_not_a_dead_token() {
         let e = interpret_refresh(StatusCode::FORBIDDEN, "<html>Access Denied</html>").unwrap_err();
-        assert!(matches!(e, ApiError::Auth(m) if m.contains("bot protection")));
+        // Other, not Auth: a bot block is not fixed by re-capturing a token.
+        assert!(matches!(e, ApiError::Other(m) if m.contains("bot protection")));
+    }
+
+    #[test]
+    fn sso_5xx_says_retry_not_relogin() {
+        // EDF's SSO timing out behind Akamai (observed as 504 text/html).
+        let e = interpret_refresh(StatusCode::GATEWAY_TIMEOUT, "<html></html>").unwrap_err();
+        assert!(
+            matches!(&e, ApiError::Other(m) if m.contains("temporarily unavailable") && m.contains("504"))
+        );
+        assert!(
+            !e.to_string().contains("--login-app"),
+            "must not tell the user to re-login"
+        );
+        let e = interpret_refresh(StatusCode::BAD_GATEWAY, "{}").unwrap_err();
+        assert!(matches!(e, ApiError::Other(_)));
+    }
+
+    #[test]
+    fn unexpected_body_is_other() {
+        let e = interpret_refresh(StatusCode::OK, r#"{"foo":"bar"}"#).unwrap_err();
+        assert!(matches!(e, ApiError::Other(m) if m.contains("unexpected")));
     }
 }
