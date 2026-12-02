@@ -39,10 +39,22 @@ There is no login / password of your own here: EDF signs you in through its SSO 
 
 The EDF & Moi app keeps a long-lived **refresh token**. Give it to the server once and it mints short-lived SSO access tokens from it and renews them on its own, so you never re-authenticate. Those tokens are accepted on `api-edf.edelia.fr`, the app's own API host, which answers exactly like the web host.
 
-Capture the app's traffic once (e.g. [Proxyman](https://proxyman.io); the app does not pin its certificates). From an `authorization_code` token response take `refresh_token`, and from any API request its `person-ext-id` and `site-ext-id` headers, then:
+Capture the app's traffic once (e.g. [Proxyman](https://proxyman.io); the app does not pin its certificates) and export it to a HAR. **Only an `authorization_code` token response carries a `refresh_token`** — the `refresh_token` grant's own response does not — so take it from the login response, not simply the latest `access_token` call:
 
 ```sh
-printf '%s' "<refresh>:<person-ext-id>:<site-ext-id>" | mcp-edf --login-app
+RT=$(jq -r '[.log.entries[]
+  | select(.request.url | endswith("/access_token"))
+  | select((.request.postData.text // "") | contains("grant_type=authorization_code"))
+  | .response.content
+  | (if .encoding == "base64" then (.text | @base64d) else .text end)
+  | fromjson.refresh_token] | last' capture.har)
+# expect a 36-char UUID:  echo "${#RT}"  → 36
+```
+
+The `person-ext-id` (10 digits) and `site-ext-id` (12 digits) are request headers on any `api-edf.edelia.fr` call in the same capture. Then feed the three values:
+
+```sh
+printf '%s' "$RT:<person-ext-id>:<site-ext-id>" | mcp-edf --login-app
 # ok: EDF accepted the app refresh token
 # {"current":{"since":"2025-03-14","tariff":"TARIF_BLEU_V2","option":"TEMPO","subscribed_power_kva":9.0},…}
 # ok: stored in the keychain (service 'mcp-edf-app'); the server renews access tokens by itself
